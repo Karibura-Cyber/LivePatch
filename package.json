@@ -1,0 +1,24 @@
+{
+  "name": "com.karibura-cyber.livepatch",
+  "displayName": "LivePatch",
+  "version": "0.2.0",
+  "unity": "2021.3",
+  "description": "Hot reload for C# scripts and Inspector fields in the Unity Editor, without a domain reload. Editor only: nothing is added to builds.",
+  "keywords": [
+    "hot reload",
+    "editor",
+    "iteration"
+  ],
+  "author": {
+    "name": "karibura-cyber",
+    "url": "https://github.com/karibura-cyber"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/karibura-cyber/livepatch.git"
+  },
+  "documentationUrl": "https://github.com/karibura-cyber/livepatch#readme",
+  "changelogUrl": "https://github.com/karibura-cyber/livepatch/blob/main/CHANGELOG.md",
+  "licensesUrl": "https://github.com/karibura-cyber/livepatch/blob/main/LICENSE.md"
+}
