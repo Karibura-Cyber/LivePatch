@@ -432,12 +432,17 @@ namespace LivePatch.Server
 
         static Dictionary<string, TypeSnap> Snap(ModuleDefinition m, IEnumerable<SyntaxTree> trees)
         {
-            var names = new HashSet<string>();
-            foreach (var t in trees) foreach (var n in t.GetRoot().DescendantNodes(x => !(x is BaseMethodDeclarationSyntax) && !(x is BasePropertyDeclarationSyntax) && !(x is FieldDeclarationSyntax)))
-                    if (n is BaseTypeDeclarationSyntax || n is DelegateDeclarationSyntax) names.Add(MetadataName(n));
+            var names = DeclaredTypes(trees);
             var r = new Dictionary<string, TypeSnap>();
             foreach (var t in m.GetTypes()) if (names.Contains(t.FullName)) r[t.FullName] = TypeSnap.Of(t);
             return r;
+        }
+        static HashSet<string> DeclaredTypes(IEnumerable<SyntaxTree> trees)
+        {
+            var names = new HashSet<string>();
+            foreach (var t in trees) foreach (var n in t.GetRoot().DescendantNodes(x => !(x is BaseMethodDeclarationSyntax) && !(x is BasePropertyDeclarationSyntax) && !(x is FieldDeclarationSyntax)))
+                    if (n is BaseTypeDeclarationSyntax || n is DelegateDeclarationSyntax) names.Add(MetadataName(n));
+            return names;
         }
         // Matched by shape because file-scoped namespaces do not exist in the oldest supported Roslyn.
         public static string NamespaceName(SyntaxNode n) => n is MemberDeclarationSyntax && n.GetType().Name.EndsWith("NamespaceDeclarationSyntax") ? n.ChildNodes().OfType<NameSyntax>().First().ToString() : null;
@@ -486,7 +491,7 @@ namespace LivePatch.Server
         public IEnumerable<string> AllFiles() => _projects.Values.SelectMany(p => p.Docs.Keys);
 
         /// <summary>Compiles a batch of saved files. One patch per affected assembly, dependencies first.</summary>
-        public List<PatchMsg> Apply(IEnumerable<string> paths)
+        public int Apply(IEnumerable<string> paths, Action<PatchMsg> send)
         {
             var batches = new Dictionary<Project, List<(string path, string unity)>>();
             foreach (var path in paths)
@@ -496,16 +501,27 @@ namespace LivePatch.Server
                 if (!batches.TryGetValue(p, out var l)) batches[p] = l = new List<(string, string)>();
                 l.Add((path, unity));
             }
-            var output = new List<PatchMsg>();
-            foreach (var p in batches.Keys.OrderBy(k => batches.Keys.Count(o => o != k && k.Info.References.Any(r => Path.GetFileNameWithoutExtension(r) == o.Info.Name))))
+            int sent = 0;
+            // Sent one by one: if a later assembly fails, the editor must still get the patches that were committed.
+            void Out(PatchMsg m) { if (m != null && m.Id != 0) { sent++; send(m); } }
+            foreach (var p in batches.Keys.OrderBy(k => batches.Keys.Count(o => o != k && References(k, o))).ToList())
             {
-                var m = ApplyTo(p, batches[p]);
-                if (m != null) output.Add(m);
+                var replaced = new HashSet<string>();
+                Out(ApplyTo(p, batches[p], replaced));
+                if (replaced.Count == 0) continue;
+                // Other assemblies may call the generic methods that just got a new version.
+                foreach (var user in _projects.Values.Where(u => u != p && References(u, p)).OrderBy(u => _projects.Values.Count(o => References(u, o))).ToList())
+                {
+                    batches.TryGetValue(user, out var own);
+                    Out(ApplyTo(user, own ?? new List<(string, string)>(), replaced));
+                }
             }
-            return output;
+            return sent;
         }
 
-        PatchMsg ApplyTo(Project p, List<(string path, string unity)> files)
+        static bool References(Project user, Project used) => user.Info.References.Any(r => Path.GetFileNameWithoutExtension(r) == used.Info.Name);
+
+        PatchMsg ApplyTo(Project p, List<(string path, string unity)> files, HashSet<string> replaced)
         {
             double compile = 0; var sw = new Stopwatch(); double ms;
             CSharpCompilation baseline = null, next = null; Dictionary<SourceDoc, SyntaxTree> nextTrees = null;
@@ -525,7 +541,14 @@ namespace LivePatch.Server
                 }
                 else if (text != d.Text) texts[d] = text;
             }
-            if (texts.Count == 0 && removed.Count == 0) return null;
+            if (texts.Count == 0 && removed.Count == 0)
+            {
+                if (replaced.Count == 0) return null;
+                var names = new HashSet<string>(replaced.Select(MemberName));
+                foreach (var d in p.Docs.Values) if (d.Mentions(names)) texts[d] = d.Text;
+                if (texts.Count == 0) return null;
+                CheckReach(p, texts.Count);
+            }
 
             if (added.Count > 0)
             {
@@ -573,31 +596,44 @@ namespace LivePatch.Server
             var before = Baseline();
             var after = SnapNext(module);
 
-            // If a signature or constant went away, users of it in untouched files must be recompiled as well.
-            var gone = Disappeared(before, after);
-            if (gone.Count > 0)
+            // If a signature or constant went away, or a generic method got a new version, its users in untouched files
+            // must be recompiled as well. A generic user is replaced too, so this repeats until nothing new turns up.
+            while (true)
             {
+                var gone = Disappeared(before, after); gone.UnionWith(GenericNames(module, before, after, replaced));
+                if (gone.Count == 0) break;
                 var users = p.Docs.Values.Where(d => !d.Full && !newTrees.ContainsKey(d) && !removed.Contains(d) && d.Mentions(gone)).ToList();
-                if (users.Count > 0)
-                {
-                    foreach (var u in users) texts[u] = u.Text;
-                    Rebuild();
-                    module = EmitChecked(p, next, WholeNext, out ms); compile += ms;
-                    before = Baseline();
-                    after = SnapNext(module);
-                }
+                if (users.Count == 0) break;
+                CheckReach(p, texts.Count + users.Count);
+                foreach (var u in users) texts[u] = u.Text;
+                Rebuild();
+                module = EmitChecked(p, next, WholeNext, out ms); compile += ms;
+                before = Baseline();
+                after = SnapNext(module);
             }
 
             sw.Start();
             var id = PatchCount + 1;
             var name = "LivePatch.Patch." + id + "." + Guid.NewGuid().ToString("N").Substring(0, 6);
-            var r = new PatchBuilder(_world, p.Hot, module, id, name, p.Resolver).Build(before, after);
+            var r = new PatchBuilder(_world, p.Hot, module, id, name, p.Resolver, replaced).Build(before, after);
             r.Commit();
             // Remember types that vanished (moved file, half-finished edit) so they are still diffed if they return.
             foreach (var kv in before) if (!after.ContainsKey(kv.Key)) after[kv.Key] = kv.Value;
-            p.Snapshot = after; p.Compilation = next; p.Trees = nextTrees; p.Edited = true;
             foreach (var d in added) p.Docs[d.FullPath] = d;
             foreach (var d in removed) { p.Docs.Remove(d.FullPath); p.Unregister(d); }
+            // Files that were only pulled in as users go back to being skeletons, or they would slow down every later save.
+            var pulled = newTrees.Keys.Where(d => !d.Full && ReferenceEquals(texts[d], d.Text)).ToList();
+            if (pulled.Count > 0)
+            {
+                var final = new Dictionary<SourceDoc, SyntaxTree>(nextTrees);
+                foreach (var d in pulled) { if (p.Trees.TryGetValue(d, out var t)) final[d] = t; else final.Remove(d); }
+                // A partial type can also live in a file that stays edited; keep tracking that one.
+                var keep = DeclaredTypes(final.Where(kv => kv.Key.Full || newTrees.ContainsKey(kv.Key) && !pulled.Contains(kv.Key)).Select(kv => kv.Value));
+                foreach (var n in DeclaredTypes(pulled.Select(d => newTrees[d]))) if (!keep.Contains(n)) after.Remove(n);
+                next = Morph(next, nextTrees, final); nextTrees = final;
+                foreach (var d in pulled) newTrees.Remove(d);
+            }
+            p.Snapshot = after; p.Compilation = next; p.Trees = nextTrees; p.Edited = true;
             foreach (var kv in newTrees) { kv.Key.Current = kv.Value; kv.Key.Full = true; kv.Key.Edited(texts[kv.Key]); kv.Key.Index(kv.Value); p.Register(kv.Key); }
             p.Invalidate();
             if (r.Empty) return new PatchMsg { Id = 0 };
@@ -608,6 +644,40 @@ namespace LivePatch.Server
                 Baselines = _projects.Values.SelectMany(x => new[] { x.Info.Name, x.Mvid }).ToArray(),
                 Detours = r.Detours.ToArray(), AddedMethods = r.Added.ToArray(), Fields = r.Fields.ToArray(), CompileMs = compile, BuildMs = sw.Elapsed.TotalMilliseconds
             };
+        }
+
+        const int MaxFiles = 100;
+        /// <summary>Beyond this, recompiling every user one by one is slower than letting Unity reload.</summary>
+        static void CheckReach(Project p, int files)
+        {
+            if (files > MaxFiles) throw new RudeEditException(p.Info.Name + ": the edited generic method, signature or constant is used by " + files + " files; a full reload is faster");
+        }
+
+        static string MemberName(string key)
+        {
+            var n = key.Substring(key.IndexOf("::") + 2); n = n.Substring(0, n.IndexOf('`'));
+            return n.StartsWith("get_") || n.StartsWith("set_") || n.StartsWith("add_") ? n.Substring(4) : n.StartsWith("remove_") ? n.Substring(7) : n;
+        }
+
+        /// <summary>Names of generic methods that this edit replaces, directly or because they call one that is.</summary>
+        static IEnumerable<string> GenericNames(ModuleDefinition module, Dictionary<string, TypeSnap> before, Dictionary<string, TypeSnap> after, HashSet<string> replaced)
+        {
+            var keys = new HashSet<string>(replaced); var generic = new List<(string key, MethodDefinition m)>();
+            foreach (var t in module.GetTypes())
+            {
+                if (!after.TryGetValue(t.FullName, out var now) || !before.TryGetValue(t.FullName, out var old)) continue;
+                foreach (var m in t.Methods)
+                {
+                    if (!m.HasBody || Sig.Generated(m.Name) || !(m.HasGenericParameters || t.HasGenericParameters)) continue;
+                    var k = Sig.Method(m); generic.Add((k, m));
+                    if (old.Methods.TryGetValue(k, out var was) && was != now.Methods[k]) keys.Add(k);
+                }
+            }
+            if (keys.Count == 0) return keys;
+            var calls = generic.Select(g => (g.key, calls: TypeSnap.Calls(g.m))).ToList();
+            while (calls.Any(c => !keys.Contains(c.key) && c.calls.Overlaps(keys)))
+                foreach (var c in calls) if (c.calls.Overlaps(keys)) keys.Add(c.key);
+            return keys.Select(MemberName);
         }
 
         static HashSet<string> Disappeared(Dictionary<string, TypeSnap> before, Dictionary<string, TypeSnap> after)

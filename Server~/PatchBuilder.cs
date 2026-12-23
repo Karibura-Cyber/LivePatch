@@ -158,7 +158,11 @@ namespace LivePatch.Server
                         foreach (var p in r.Parameters) sb.Append(Sig.Type(p.ParameterType, true)).Append(',');
                         sb.Append(')').Append(Sig.Type(r.ReturnType, true));
                         if (r is GenericInstanceMethod g) foreach (var a in g.GenericArguments) { sb.Append('<').Append(Sig.Type(a, true)); Follow(a, tail, seen); }
-                        if (r.GetElementMethod() is MethodDefinition d && (Sig.Generated(d.Name) || Sig.Generated(d.DeclaringType))) { tail.Add(d); Follow(d.DeclaringType, tail, seen); }
+                        if (r.DeclaringType.GetElementType() is TypeDefinition dt && (Sig.Generated(r.Name) || Sig.Generated(dt)))
+                        {
+                            var rk = Sig.Method(r); var d = dt.Methods.FirstOrDefault(x => Sig.Method(x) == rk);
+                            if (d != null) tail.Add(d); Follow(dt, tail, seen);
+                        }
                         break;
                     default: sb.Append(Convert.ToString(i.Operand, System.Globalization.CultureInfo.InvariantCulture)); break;
                 }
@@ -167,10 +171,30 @@ namespace LivePatch.Server
                 sb.Append("\nEH").Append(h.HandlerType).Append(index[h.TryStart]).Append(',').Append(index[h.HandlerStart]).Append(h.CatchType == null ? "" : Sig.Type(h.CatchType, true));
             foreach (var d in tail) Hash(sb, d, seen);
         }
+        /// <summary>Signatures of everything a method calls, looking through its lambdas, local functions and state machines.</summary>
+        public static HashSet<string> Calls(MethodDefinition m) { var r = new HashSet<string>(); Calls(m, r, new HashSet<object>()); return r; }
+        static void Calls(MethodDefinition m, HashSet<string> result, HashSet<object> seen)
+        {
+            if (!m.HasBody || !seen.Add(m)) return;
+            var tail = new List<MethodDefinition>();
+            foreach (var v in m.Body.Variables) Follow(v.VariableType.GetElementType(), tail, seen);
+            foreach (var i in m.Body.Instructions)
+            {
+                if (i.Operand is TypeReference t) Follow(t.GetElementType(), tail, seen);
+                if (!(i.Operand is MethodReference r)) continue;
+                result.Add(Sig.Method(r));
+                var type = r.DeclaringType.GetElementType() as TypeDefinition;
+                if (type == null || !(Sig.Generated(r.Name) || Sig.Generated(type))) continue;
+                Follow(type, tail, seen);
+                var key = Sig.Method(r); var d = type.Methods.FirstOrDefault(x => Sig.Method(x) == key); if (d != null) tail.Add(d);
+            }
+            foreach (var d in tail) Calls(d, result, seen);
+        }
+
         // State machines are only reached through their type, so pull all their methods in.
         static void Follow(TypeReference t, List<MethodDefinition> tail, HashSet<object> seen)
         {
-            if (t is TypeDefinition d && d.Name != "<>c" && Sig.Generated(d) && seen.Add(d)) tail.AddRange(d.Methods);
+            if (t.GetElementType() is TypeDefinition d && d.Name != "<>c" && Sig.Generated(d) && seen.Add(d)) tail.AddRange(d.Methods);
         }
     }
 
@@ -206,10 +230,17 @@ namespace LivePatch.Server
         readonly Dictionary<string, Document> _docs = new Dictionary<string, Document>();
         readonly Queue<Action> _work = new Queue<Action>();
         readonly List<Action> _afterWrite = new List<Action>(), _commit = new List<Action>();
+        /// <summary>Generic methods that get a new version in this patch (or, for other assemblies, in this batch).</summary>
+        readonly HashSet<string> _replaced;
+        /// <summary>Generic parameters of the method being cloned. A type's parameters become the clone's own, so this differs per clone.</summary>
+        Dictionary<GenericParameter, GenericParameter> _context;
+        /// <summary>Set while mapping a member's signature, where "!0" means the declaring type's argument and must not be substituted.</summary>
+        Func<GenericParameter, TypeReference> _signature;
         MethodReference _storeGet;
 
-        public PatchBuilder(Dictionary<string, HotAssembly> world, HotAssembly asm, ModuleDefinition src, int id, string patchName, RefResolver resolver)
+        public PatchBuilder(Dictionary<string, HotAssembly> world, HotAssembly asm, ModuleDefinition src, int id, string patchName, RefResolver resolver, HashSet<string> replaced = null)
         {
+            _replaced = replaced ?? new HashSet<string>();
             _resolver = resolver; _world = world; _asm = asm; _src = src; _id = id;
             foreach (var t in src.GetTypes()) _srcTypes[t.FullName] = t;
             var ad = AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition(patchName, new Version(0, 0, 0, 0)), patchName + ".dll", new ModuleParameters { Kind = ModuleKind.Dll, AssemblyResolver = resolver });
@@ -218,6 +249,8 @@ namespace LivePatch.Server
             var core = src.AssemblyReferences.FirstOrDefault(r => r.Name == "netstandard") ?? src.AssemblyReferences.FirstOrDefault(r => r.Name == "mscorlib");
             if (core != null) AsmRef(core.Name);
         }
+
+        public HashSet<string> Replaced => _replaced;
 
         public PatchResult Build(Dictionary<string, TypeSnap> before, Dictionary<string, TypeSnap> after)
         {
@@ -229,6 +262,7 @@ namespace LivePatch.Server
                 if (old == null) continue; // moved between files
                 DiffType(type, old, kv.Value);
             }
+            PatchCallers(after);
             while (_work.Count > 0) _work.Dequeue()();
 
             if (_result.Detours.Count == 0 && _dst.Types.Count <= 1 && _result.Fields.Count == 0 && _afterWrite.Count == 0) { _result.Empty = true; _result.Commit = () => { }; return _result; }
@@ -289,6 +323,44 @@ namespace LivePatch.Server
             }
         }
 
+        static readonly HashSet<string> UnityMessages = new HashSet<string> { "Awake", "Start", "Update", "LateUpdate", "FixedUpdate", "Reset" };
+
+        static bool IsGeneric(MethodReference m) => m.HasGenericParameters || m.DeclaringType.GetElementType().HasGenericParameters;
+
+        /// <summary>
+        /// The JIT compiles a generic method many times and shares some of those copies through a hidden argument, so there
+        /// is no single place to put a jump. Instead a new version is emitted and everything that calls the method is
+        /// patched to call that version. This only works if every caller can be found by reading the code.
+        /// </summary>
+        void Replace(TypeDefinition type, MethodDefinition m, string key)
+        {
+            if (m.IsConstructor) throw new RudeEditException(Sig.Display(m) + ": constructor or field initializer of a generic type changed");
+            if (m.IsVirtual) throw new RudeEditException(Sig.Display(m) + ": virtual, override or interface method of a generic type changed");
+            if (!m.IsStatic && (UnityMessages.Contains(m.Name) || (m.Name.StartsWith("On") && m.ReturnType.FullName == "System.Void" && !m.HasGenericParameters && m.IsPrivate))) throw new RudeEditException(Sig.Display(m) + ": Unity message in a generic type changed");
+            _replaced.Add(key);
+            CloneMethod(m);
+        }
+
+        void PatchCallers(Dictionary<string, TypeSnap> after)
+        {
+            if (_replaced.Count == 0) return;
+            var candidates = after.Keys.Where(k => _srcTypes.ContainsKey(k) && _asm.TypeExists(k)).SelectMany(k => _srcTypes[k].Methods)
+                .Where(m => m.HasBody && !Sig.Generated(m.Name) && !_methods.ContainsKey(m)).Select(m => (m, calls: TypeSnap.Calls(m))).ToList();
+            // A generic caller becomes a new version itself, and then its own callers need patching.
+            for (var again = true; again;)
+            {
+                again = false;
+                foreach (var c in candidates.ToArray())
+                {
+                    if (_methods.ContainsKey(c.m)) { candidates.Remove(c); continue; }
+                    if (!c.calls.Overlaps(_replaced)) continue;
+                    candidates.Remove(c); again = true;
+                    if (c.m.IsConstructor && c.m.IsStatic) continue;
+                    Patch(c.m.DeclaringType, c.m, Sig.Method(c.m), true);
+                }
+            }
+        }
+
         void Patch(TypeDefinition type, MethodDefinition m, string key, bool existed)
         {
             foreach (var a in m.CustomAttributes.Concat(type.CustomAttributes))
@@ -298,13 +370,12 @@ namespace LivePatch.Server
             _asm.MethodHomes.TryGetValue(key, out var home);
             if (!known && home == null)
             {
-                if (type.HasGenericParameters) throw new RudeEditException(Sig.Display(m) + ": method added to a generic type");
                 if (m.IsConstructor) throw new RudeEditException(Sig.Display(m) + ": constructor added");
                 if (m.IsVirtual && !m.IsNewSlot) throw new RudeEditException(Sig.Display(m) + ": override added");
                 CloneMethod(m);
                 return;
             }
-            if (type.HasGenericParameters || m.HasGenericParameters) throw new RudeEditException(Sig.Display(m) + ": generic method changed");
+            if (IsGeneric(m)) { Replace(type, m, key); return; }
             // A struct instance method must keep the instance calling convention: with a hidden return buffer the
             // argument order differs between "static f(ref T)" and "T.f()".
             var clone = MakeClone(m, asInstance: known && type.IsValueType && !m.IsStatic);
@@ -356,7 +427,7 @@ namespace LivePatch.Server
             var key = owner.FullName + (valueType ? "|v" : "");
             if (_containers.TryGetValue(key, out var c)) return c;
             var root = owner; while (root.DeclaringType != null) root = root.DeclaringType;
-            var name = owner.FullName.Substring(root.Namespace.Length).TrimStart('.').Replace('/', '_') + "__Hot" + _id + (valueType ? "v" : "");
+            var name = owner.FullName.Substring(root.Namespace.Length).TrimStart('.').Replace('/', '_').Replace('`', '_') + "__Hot" + _id + (valueType ? "v" : "");
             c = new TypeDefinition(root.Namespace, name, TypeAttributes.Public | TypeAttributes.BeforeFieldInit | TypeAttributes.Sealed, valueType ? Core("System", "ValueType", false) : _dst.TypeSystem.Object);
             if (valueType) c.IsSequentialLayout = true;
             _dst.Types.Add(c);
@@ -369,7 +440,6 @@ namespace LivePatch.Server
         {
             if (_methods.TryGetValue(m, out var done)) return done;
             if (m.IsConstructor) throw new RudeEditException(Sig.Display(m) + ": constructor added");
-            if (m.DeclaringType.HasGenericParameters) throw new RudeEditException(Sig.Display(m) + ": generic type changed");
             var clone = MakeClone(m, false);
             if (Sig.Generated(m.Name)) return clone;
             var key = Sig.Method(m); var type = m.DeclaringType; var cont = clone.DeclaringType;
@@ -378,6 +448,7 @@ namespace LivePatch.Server
             _afterWrite.Add(() =>
             {
                 home.Token = clone.MetadataToken.ToInt32();
+                if (IsGeneric(m)) return;
                 Owner(type, (a, t) => _result.Added.Add(new AddedMethodEntry { Assembly = a, OwnerType = t, Name = m.Name, Method = home.Token }));
             });
             return clone;
@@ -390,15 +461,37 @@ namespace LivePatch.Server
             if (asInstance) clone.HasThis = true;
             _methods[m] = clone;
             Container(m.DeclaringType, asInstance).Methods.Add(clone);
-            CopyGenericParameters(m, clone);
-            if (m.HasThis && !asInstance)
+            // Foo<T>.M<U>(x) becomes static M<T, U>(Foo<T> self, x).
+            var context = new Dictionary<GenericParameter, GenericParameter>();
+            In(context, () =>
             {
-                TypeReference self = Map(m.DeclaringType);
-                clone.Parameters.Add(new ParameterDefinition("self", ParameterAttributes.None, m.DeclaringType.IsValueType ? new ByReferenceType(self) : self));
-            }
-            CopySignature(m, clone);
-            _work.Enqueue(() => CopyBody(m, clone));
+                CopyGenericParameters(m.DeclaringType, clone); CopyGenericParameters(m, clone);
+                if (m.HasThis && !asInstance)
+                {
+                    var self = SelfType(m.DeclaringType, clone);
+                    clone.Parameters.Add(new ParameterDefinition("self", ParameterAttributes.None, m.DeclaringType.IsValueType ? new ByReferenceType(self) : self));
+                }
+                CopySignature(m, clone);
+            });
+            _work.Enqueue(() => In(context, () => CopyBody(m, clone)));
             return clone;
+        }
+
+        /// <summary>Runs with the given generic context and restores the previous one; copying a type can start in the middle of anything.</summary>
+        void In(Dictionary<GenericParameter, GenericParameter> context, Action body)
+        {
+            var (c, g) = (_context, _signature); _context = context; _signature = null;
+            try { body(); } finally { _context = c; _signature = g; }
+        }
+        TypeReference SignatureType(TypeReference t, Func<GenericParameter, TypeReference> parameter = null)
+        {
+            var old = _signature; _signature = parameter ?? (p => p);
+            try { return Map(t); } finally { _signature = old; }
+        }
+        TypeReference SelfType(TypeReference type, IGenericParameterProvider owner)
+        {
+            var e = Map(type.GetElementType()); var n = type.GetElementType().GenericParameters.Count; if (n == 0) return e;
+            var g = new GenericInstanceType(e); for (int i = 0; i < n; i++) g.GenericArguments.Add(owner.GenericParameters[i]); return g;
         }
 
         void CopySignature(MethodDefinition m, MethodDefinition to)
@@ -414,8 +507,9 @@ namespace LivePatch.Server
 
         void CopyGenericParameters(IGenericParameterProvider from, IGenericParameterProvider to)
         {
-            foreach (var g in from.GenericParameters) { var n = new GenericParameter(g.Name, to) { Attributes = g.Attributes }; to.GenericParameters.Add(n); _gps[g] = n; }
-            foreach (var g in from.GenericParameters) foreach (var c in g.Constraints) _gps[g].Constraints.Add(new GenericParameterConstraint(Map(c.ConstraintType)));
+            var map = _context ?? _gps;
+            foreach (var g in from.GenericParameters) { var n = new GenericParameter(g.Name, to) { Attributes = g.Attributes & ~GenericParameterAttributes.VarianceMask }; if (to is TypeDefinition) n.Attributes = g.Attributes; to.GenericParameters.Add(n); map[g] = n; }
+            foreach (var g in from.GenericParameters) foreach (var c in g.Constraints) map[g].Constraints.Add(new GenericParameterConstraint(Map(c.ConstraintType)));
         }
 
         void CopyBody(MethodDefinition m, MethodDefinition to)
@@ -642,10 +736,10 @@ namespace LivePatch.Server
         {
             if (_copiedTypes.TryGetValue(t, out var c)) return c;
             if (t.DeclaringType != null && NeedsCopy(t.DeclaringType)) { CopyType(t.DeclaringType); return _copiedTypes[t]; }
-            if (t.DeclaringType != null && t.DeclaringType.HasGenericParameters) throw new RudeEditException(t.DeclaringType.Name + ": generic type changed");
+            if (t.DeclaringType != null && t.DeclaringType.HasGenericParameters && !Sig.Generated(t)) throw new RudeEditException(t.DeclaringType.Name + ": type nested in a generic type was added");
             c = Shell(t, t.DeclaringType != null);
             if (t.DeclaringType != null) Container(t.DeclaringType).NestedTypes.Add(c); else _dst.Types.Add(c);
-            Fill(t, c);
+            In(null, () => Fill(t, c));
             return c;
         }
 
@@ -761,7 +855,7 @@ namespace LivePatch.Server
         {
             switch (t)
             {
-                case GenericParameter p: return _gps.TryGetValue(p, out var np) ? np : p;
+                case GenericParameter p: if (_signature != null) return _signature(p); if (_context != null && _context.TryGetValue(p, out var cp)) return cp; return _gps.TryGetValue(p, out var np) ? np : p;
                 case GenericInstanceType g: { var n = new GenericInstanceType(Map(g.ElementType)); foreach (var a in g.GenericArguments) n.GenericArguments.Add(Map(a)); return n; }
                 case ArrayType a: { var n = new ArrayType(Map(a.ElementType), a.Rank); if (!a.IsVector) { n.Dimensions.Clear(); foreach (var d in a.Dimensions) n.Dimensions.Add(d); } return n; }
                 case ByReferenceType b: return new ByReferenceType(Map(b.ElementType));
@@ -803,13 +897,20 @@ namespace LivePatch.Server
 
         MethodReference MapMethod(MethodReference m, out bool becameStatic)
         {
-            becameStatic = false;
-            if (m is GenericInstanceMethod g)
-            {
-                var n = new GenericInstanceMethod(MapMethod(g.ElementMethod, out becameStatic));
-                foreach (var a in g.GenericArguments) n.GenericArguments.Add(Map(a));
-                return n;
-            }
+            var element = m is GenericInstanceMethod gm ? gm.ElementMethod : m;
+            var target = MapElement(element, out becameStatic, out var moved);
+            // A moved method carries its type's arguments as well: Foo<int>.M<string> is now M<int, string>.
+            var args = new List<TypeReference>();
+            if (moved && m.DeclaringType is GenericInstanceType gt) args.AddRange(gt.GenericArguments);
+            if (m is GenericInstanceMethod gi) args.AddRange(gi.GenericArguments);
+            if (args.Count == 0) return target;
+            var n = new GenericInstanceMethod(target); foreach (var a in args) n.GenericArguments.Add(Map(a));
+            return n;
+        }
+
+        MethodReference MapElement(MethodReference m, out bool becameStatic, out bool moved)
+        {
+            becameStatic = moved = false;
             var decl = m.DeclaringType.GetElementType();
             if (!(m.DeclaringType is ArrayType))
             {
@@ -822,13 +923,14 @@ namespace LivePatch.Server
                         CopyType(owner); var copy = _methods[def];
                         return m.DeclaringType is GenericInstanceType || owner.HasGenericParameters ? External(m) : copy;
                     }
-                    if (!_asm.HasMethod(owner.FullName, key))
+                    var replaced = _replaced.Contains(key);
+                    if (replaced || !_asm.HasMethod(owner.FullName, key) || _asm.MethodHomes.ContainsKey(key))
                     {
-                        becameStatic = def.HasThis;
-                        return _asm.MethodHomes.TryGetValue(key, out var h) ? HomeMethod(h, m) : CloneMethod(def);
+                        becameStatic = def.HasThis; moved = true;
+                        return !replaced && _asm.MethodHomes.TryGetValue(key, out var h) ? HomeMethod(h, m) : CloneMethod(def);
                     }
                 }
-                else if (_world.TryGetValue(scope, out var hot) && !hot.HasMethod(decl.FullName, key) && hot.MethodHomes.TryGetValue(key, out var h)) { becameStatic = m.HasThis; return HomeMethod(h, m); }
+                else if (_world.TryGetValue(scope, out var hot) && hot.MethodHomes.TryGetValue(key, out var h)) { becameStatic = m.HasThis; moved = true; return HomeMethod(h, m); }
             }
             return External(m);
         }
@@ -836,10 +938,12 @@ namespace LivePatch.Server
         MethodReference HomeMethod(Home h, MethodReference m)
         {
             var r = new MethodReference(h.Member, _dst.TypeSystem.Void, HomeRef(h, h.Path.Length, false)) { HasThis = false };
-            foreach (var _ in m.GenericParameters) r.GenericParameters.Add(new GenericParameter(r));
-            r.ReturnType = Map(m.ReturnType);
-            if (m.HasThis) { var self = Map(m.DeclaringType); r.Parameters.Add(new ParameterDefinition(m.DeclaringType.IsValueType ? new ByReferenceType(self) : self)); }
-            foreach (var p in m.Parameters) r.Parameters.Add(new ParameterDefinition(Map(p.ParameterType)));
+            var declared = m.DeclaringType.GetElementType(); var n = declared.GenericParameters.Count;
+            for (int i = 0; i < n + m.GenericParameters.Count; i++) r.GenericParameters.Add(new GenericParameter(r));
+            TypeReference Sub(GenericParameter p) => r.GenericParameters[p.Type == GenericParameterType.Type ? p.Position : n + p.Position];
+            r.ReturnType = SignatureType(m.ReturnType, Sub);
+            if (m.HasThis) { var self = SelfType(declared, r); r.Parameters.Add(new ParameterDefinition(declared.IsValueType ? new ByReferenceType(self) : self)); }
+            foreach (var p in m.Parameters) r.Parameters.Add(new ParameterDefinition(SignatureType(p.ParameterType, Sub)));
             return r;
         }
 
@@ -847,8 +951,8 @@ namespace LivePatch.Server
         {
             var r = new MethodReference(m.Name, _dst.TypeSystem.Void, Map(m.DeclaringType)) { HasThis = m.HasThis, ExplicitThis = m.ExplicitThis, CallingConvention = m.CallingConvention };
             foreach (var _ in m.GenericParameters) r.GenericParameters.Add(new GenericParameter(r));
-            r.ReturnType = Map(m.ReturnType);
-            foreach (var p in m.Parameters) r.Parameters.Add(new ParameterDefinition(Map(p.ParameterType)));
+            r.ReturnType = SignatureType(m.ReturnType);
+            foreach (var p in m.Parameters) r.Parameters.Add(new ParameterDefinition(SignatureType(p.ParameterType)));
             return r;
         }
 
@@ -863,16 +967,16 @@ namespace LivePatch.Server
                 if (NeedsCopy(owner))
                 {
                     CopyType(owner);
-                    return owner.HasGenericParameters ? new FieldReference(f.Name, Map(f.FieldType), Map(f.DeclaringType)) : _fields[def];
+                    return owner.HasGenericParameters ? new FieldReference(f.Name, SignatureType(f.FieldType), Map(f.DeclaringType)) : _fields[def];
                 }
                 if (!_asm.HasField(owner.FullName, key))
                 {
                     holder = true;
-                    return _asm.FieldHomes.TryGetValue(key, out var h) ? new FieldReference("value", Map(f.FieldType), HomeRef(h, 1, false)) : HolderFor(def);
+                    return _asm.FieldHomes.TryGetValue(key, out var h) ? new FieldReference("value", SignatureType(f.FieldType), HomeRef(h, 1, false)) : HolderFor(def);
                 }
             }
-            else if (_world.TryGetValue(scope, out var hot) && !hot.HasField(decl.FullName, key) && hot.FieldHomes.TryGetValue(key, out var h)) { holder = true; return new FieldReference("value", Map(f.FieldType), HomeRef(h, 1, false)); }
-            return new FieldReference(f.Name, Map(f.FieldType), Map(f.DeclaringType));
+            else if (_world.TryGetValue(scope, out var hot) && !hot.HasField(decl.FullName, key) && hot.FieldHomes.TryGetValue(key, out var h)) { holder = true; return new FieldReference("value", SignatureType(f.FieldType), HomeRef(h, 1, false)); }
+            return new FieldReference(f.Name, SignatureType(f.FieldType), Map(f.DeclaringType));
         }
 
         // ------------------------------------------------------------------ private access

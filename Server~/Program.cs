@@ -20,6 +20,7 @@ namespace LivePatch.Server
         static CancellationTokenSource _warm = new CancellationTokenSource();
         static volatile bool _ready;
         static long _firstEventTicks;
+        static bool _failed;
 
         static int Main(string[] args)
         {
@@ -159,11 +160,12 @@ namespace LivePatch.Server
                     try
                     {
                         files = files.Where(Ws.Changed).ToArray();
-                        if (files.Length == 0) continue;
-                        var patches = Ws.Apply(files);
-                        foreach (var p in patches.Where(p => p.Id != 0)) { p.DetectMs = detect; p.SavedAtUtcTicks = saved.Ticks; Send(p.Pack()); }
+                        // A failed edit that was undone leaves nothing to compile, but the editor still shows the old problem.
+                        if (files.Length == 0) { if (_failed) { _failed = false; Send(Wire.PackStrings(MsgKind.Errors)); } continue; }
+                        var sent = Ws.Apply(files, p => { p.DetectMs = detect; p.SavedAtUtcTicks = saved.Ticks; Send(p.Pack()); });
+                        _failed = false;
                         // Tells the editor to clear earlier errors when a save produced no code change.
-                        if (patches.All(p => p.Id == 0)) Send(Wire.PackStrings(MsgKind.Errors));
+                        if (sent == 0) Send(Wire.PackStrings(MsgKind.Errors));
                     }
                     catch (CompileFailed e) { Requeue(files); Send(Wire.PackStrings(MsgKind.Errors, e.Lines)); }
                     catch (RudeEditException e) { Requeue(files); Send(Wire.PackStrings(MsgKind.NeedFull, e.Message)); }
@@ -173,6 +175,6 @@ namespace LivePatch.Server
         }
 
         /// <summary>A failed file goes into the next batch, so fixing file B also retries file A that depended on it.</summary>
-        static void Requeue(string[] files) { lock (Pending) foreach (var f in files) Pending.Add(f); }
+        static void Requeue(string[] files) { _failed = true; lock (Pending) foreach (var f in files) Pending.Add(f); }
     }
 }

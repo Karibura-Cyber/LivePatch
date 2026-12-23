@@ -23,14 +23,14 @@ The .NET runtime and Roslyn compiler that ship with Unity are used, so there is 
    https://github.com/karibura-cyber/livepatch.git
    ```
 
-   To pin a version, add its tag: `https://github.com/karibura-cyber/livepatch.git#v0.2.0`
+   To pin a version, add its tag: `https://github.com/karibura-cyber/livepatch.git#v0.3.0`
 
 Or add it to `Packages/manifest.json`:
 
 ```json
 {
   "dependencies": {
-    "com.karibura-cyber.livepatch": "https://github.com/karibura-cyber/livepatch.git#v0.2.0"
+    "com.karibura-cyber.livepatch": "https://github.com/karibura-cyber/livepatch.git#v0.3.0"
   }
 }
 ```
@@ -57,15 +57,24 @@ Use **Tools > LivePatch > Full Reload** (Ctrl+Alt+R, or Cmd+Option+R on macOS) f
 | `const` values | Other files that use the constant are updated too |
 | Added `Update`, `LateUpdate` or `FixedUpdate` | Called in Play mode |
 | New API used from another asmdef | |
+| Methods and properties of generic classes, and generic methods | See [Generic code](#generic-code) |
 
 ## What needs a Full Reload
 
 - Changing a base class or interface list, or adding an `override` or a constructor
 - Adding or removing struct fields
-- Editing generic classes or generic methods
+- In a generic class: constructors, field initializers, new fields, `virtual`/`override`/interface methods, and Unity messages such as `Awake`
+- A generic method, signature or constant whose change affects more than 100 files
 - Changing `.asmdef`, `.asmref`, `.dll` or `.rsp` files
 
 In Edit mode the reload runs automatically. In Play mode you get a warning, and it runs when you exit. You can turn this off in the Status window.
+
+## Generic code
+
+The runtime compiles a generic method separately for different types, so there is no single place to redirect. LivePatch creates a new version of the method and updates every method in your scripts that calls it.
+
+- The more files call the method, the longer the reload takes. Above 100 files a Full Reload is used instead.
+- Calls made by name (reflection, `Invoke("Name")`, `StartCoroutine("Name")`, UnityEvents set in the Inspector) keep using the old version until a Full Reload.
 
 ## Limitations
 
@@ -107,6 +116,8 @@ Time from saving a file to the new code being live, measured on Mono 6.8 / Linux
 | Small project, typical edit | 20-26 ms |
 | 3,000-file assembly, typical edit | 25-30 ms |
 | 3,000-file assembly, first save after launch | 125-155 ms |
+| Generic method called from 20 files, in a 3,000-file assembly | 0.8-1.3 s |
+| Generic method called from 140 files, in a 3,000-file assembly (above the limit, for reference) | 4-5 s |
 | 3,000-file assembly, changed `const` used by other files | 200-450 ms |
 
 ## How it works
@@ -123,7 +134,7 @@ The server listens on `127.0.0.1` only, requires a random token, and exits with 
 
 | Area | Status |
 |---|---|
-| Compiling, patching, new fields, replay after a domain reload | Tested on Mono 6.8 / Linux x64 |
+| Compiling, patching, generics, new fields, replay after a domain reload | Tested on Mono 6.8 / Linux x64 |
 | Editor integration and Play mode handling | Tested against a simulated Unity API |
 | Inspector drawing and copying field values during a Full Reload | Not yet verified in Unity |
 | Windows, macOS, ARM64 | Not yet verified |
